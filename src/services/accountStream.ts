@@ -16,6 +16,7 @@
 import WebSocket from 'ws';
 import { query } from '../db';
 import { isSystemWallet } from './systemWallets';
+import { foldIsoAccounts } from './isoAccounts';
 
 const WS_URL = process.env.BULK_WS_URL || 'wss://mainnet-ws1.bulk.trade';
 const PER_CONN = 100;
@@ -43,9 +44,11 @@ function onMessage(raw: WebSocket.Data): void {
   if (!user || !d) return;
   const now = Date.now();
   if (d.type === 'accountSnapshot') {
+    // v1.0.35: ISO accounts arrive under isoAccounts; fold them in (rows marked iso, agg* margin rebuilt).
+    const snap = foldIsoAccounts(d);
     const positions = new Map<string, LivePosition>();
-    for (const p of Array.isArray(d.positions) ? d.positions : []) if (Number(p.size)) positions.set(posKey(p), p);
-    state.set(user, { margin: { ...(d.margin ?? {}) }, positions, snapshotAt: now, updatedAt: now });
+    for (const p of Array.isArray(snap.positions) ? snap.positions : []) if (Number(p.size)) positions.set(posKey(p), p as LivePosition);
+    state.set(user, { margin: { ...(snap.margin ?? {}) } as Record<string, number>, positions, snapshotAt: now, updatedAt: now });
     return;
   }
   const s = state.get(user);

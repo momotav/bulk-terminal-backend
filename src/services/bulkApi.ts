@@ -10,6 +10,7 @@ import { bulkFetch } from './bulkAuth';
 import { swrCache } from './cache';
 import { getRequestNetwork } from './networkContext';
 import { currentLane, waitForTurn } from './lane';
+import { foldIsoAccounts } from './isoAccounts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -183,6 +184,8 @@ export interface FullAccount {
   };
   positions: Position[];
   openOrders: unknown[];
+  /** v1.0.35: each isolated-margin account's own margin, positions and orders (folded back in by foldIsoAccounts). */
+  isoAccounts?: { pubkey?: string; symbol?: string; margin?: Record<string, unknown>; positions?: Record<string, unknown>[]; openOrders?: Record<string, unknown>[] }[];
 }
 
 interface AccountResponse {
@@ -428,7 +431,8 @@ class BulkApiService {
     try {
       return await swrCache<FullAccount | null>(key, 20, async () => {
         const data = await this.postAccount(walletAddress, 'fullAccount', 8000, opts.background) as AccountResponse[];
-        if (data && data[0] && data[0].fullAccount) return data[0].fullAccount;
+        // v1.0.35 nests ISO accounts under isoAccounts; fold them back into the shape the rest of bulkstats reads.
+        if (data && data[0] && data[0].fullAccount) return foldIsoAccounts(data[0].fullAccount);
         return null;
       }, 600);
     } catch (error) {
