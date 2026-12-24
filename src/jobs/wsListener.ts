@@ -79,6 +79,12 @@ async function recordTickerSnapshot(
   fundingRate: number, 
   markPrice: number,
   premiumBps: number | null = null,
+  // BULK's regime, regime volatility and fair book price, from the same ticker message.
+  // This writer used to drop them, so the Risk page's volatility and mark-vs-fair charts
+  // only had the rare rows the REST fallback wrote (20 of 169 hourly buckets for BTC).
+  regime: number | null = null,
+  regimeVol: number | null = null,
+  fairBookPx: number | null = null,
 ): Promise<void> {
   // Rate limit: only save 1 snapshot per minute per symbol
   const lastTime = lastTickerSnapshotTime.get(symbol) || 0;
@@ -88,9 +94,9 @@ async function recordTickerSnapshot(
   
   try {
     await query(
-      `INSERT INTO ticker_snapshots (symbol, open_interest_coins, open_interest_usd, funding_rate, mark_price, mark_oracle_bps, timestamp)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
-      [symbol, openInterestCoins, openInterestUsd, fundingRate, markPrice, premiumBps]
+      `INSERT INTO ticker_snapshots (symbol, open_interest_coins, open_interest_usd, funding_rate, mark_price, mark_oracle_bps, regime, regime_vol, fair_book_px, timestamp)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())`,
+      [symbol, openInterestCoins, openInterestUsd, fundingRate, markPrice, premiumBps, regime, regimeVol, fairBookPx]
     );
     
     lastTickerSnapshotTime.set(symbol, Date.now());
@@ -853,7 +859,9 @@ function processMessage(data: WebSocket.Data): void {
       
       if (markPrice > 0) {
         // Save to ticker_snapshots (same as before, but now real-time!)
-        recordTickerSnapshot(symbol, openInterestCoins, openInterestUsd, fundingRate, markPrice, premium);
+        const num = (v: unknown) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
+        recordTickerSnapshot(symbol, openInterestCoins, openInterestUsd, fundingRate, markPrice, premium,
+          num(tickerData.regime), num(tickerData.regimeVol), num(tickerData.fairBookPx));
         // Fan out to live chart subscribers (PositionChartModal).
         publishMarketUpdate({ symbol, price: markPrice, kind: 'mark', ts: Date.now() });
       }

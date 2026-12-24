@@ -252,7 +252,7 @@ export async function initializeDatabase(): Promise<void> {
         ) THEN
           BEGIN
             CREATE UNIQUE INDEX idx_liquidations_unique
-            ON liquidations(wallet_address, symbol, timestamp)
+            ON liquidations(wallet_address, symbol, timestamp, size, price)
             WHERE wallet_address IS NOT NULL;
             RAISE NOTICE 'Created idx_liquidations_unique';
           EXCEPTION WHEN OTHERS THEN
@@ -299,6 +299,16 @@ export async function initializeDatabase(): Promise<void> {
         cost_1m NUMERIC(14, 6),
         PRIMARY KEY (symbol, ts)
       );
+      -- Depth within ±10/25/50/100 bp of the mid, both sides (USD), from BULK's
+      -- full-book impact curve (the 20-level /l2book doesn't reach that far).
+      ALTER TABLE liquidity_snapshots ADD COLUMN IF NOT EXISTS bid_10bp NUMERIC(24, 2);
+      ALTER TABLE liquidity_snapshots ADD COLUMN IF NOT EXISTS ask_10bp NUMERIC(24, 2);
+      ALTER TABLE liquidity_snapshots ADD COLUMN IF NOT EXISTS bid_25bp NUMERIC(24, 2);
+      ALTER TABLE liquidity_snapshots ADD COLUMN IF NOT EXISTS ask_25bp NUMERIC(24, 2);
+      ALTER TABLE liquidity_snapshots ADD COLUMN IF NOT EXISTS bid_50bp NUMERIC(24, 2);
+      ALTER TABLE liquidity_snapshots ADD COLUMN IF NOT EXISTS ask_50bp NUMERIC(24, 2);
+      ALTER TABLE liquidity_snapshots ADD COLUMN IF NOT EXISTS bid_100bp NUMERIC(24, 2);
+      ALTER TABLE liquidity_snapshots ADD COLUMN IF NOT EXISTS ask_100bp NUMERIC(24, 2);
       CREATE TABLE IF NOT EXISTS positioning_snapshots (
         ts TIMESTAMP NOT NULL,
         symbol VARCHAR(20) NOT NULL,
@@ -545,7 +555,7 @@ export async function initializeDatabase(): Promise<void> {
           ALTER TABLE ticker_snapshots ADD COLUMN mark_oracle_bps DECIMAL(14, 6);
         END IF;
         IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='ticker_snapshots' AND column_name='fair_book_px') THEN
-          ALTER TABLE ticker_snapshots ADD COLUMN fair_book_px DECIMAL(20, 2);
+          ALTER TABLE ticker_snapshots ADD COLUMN fair_book_px NUMERIC;
         END IF;
       END $$;
     `);
@@ -826,6 +836,42 @@ export async function initializeDatabase(): Promise<void> {
         total_trades_since_baseline BIGINT NOT NULL DEFAULT 0
       );
       INSERT INTO global_stats (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+    `);
+
+    // Prices of sub-$1 coins were cut to 2 decimals (MON 0.008355 stored as 0.01, PUMP as
+    // 0.00): the tape, liquidation map, order flow and mark-vs-fair read these columns.
+    // Unconstrained numeric keeps every digit, and dropping the typmod needs no table
+    // rewrite, so this is instant even on the big ticker_snapshots table. Old rows stay rounded.
+    await client.query(`
+      DO $$
+      DECLARE r record;
+      BEGIN
+        FOR r IN SELECT table_name, column_name FROM information_schema.columns
+                 WHERE table_schema = 'public' AND data_type = 'numeric' AND numeric_scale = 2
+                   AND (table_name, column_name) IN (('trades','price'),('liquidations','price'),('adl_events','price'),
+                        ('notifications','price'),('market_stats','price'),('ticker_snapshots','mark_price'),('ticker_snapshots','fair_book_px'))
+        LOOP
+          EXECUTE format('ALTER TABLE %I ALTER COLUMN %I TYPE numeric', r.table_name, r.column_name);
+        END LOOP;
+      EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'price precision migration skipped: %', SQLERRM;
+      END $$;
+    `);
+
+    // One liquidation that sweeps several levels lands as several fills in the same
+    // millisecond. The old unique key (wallet, symbol, timestamp) kept only the first
+    // (7ELZ98's HYPE liquidation: $1,713 + $635 stored as $635). Size and price make
+    // distinct fills distinct while exact duplicates (a reconnect re-delivery) still collapse.
+    await client.query(`
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_liquidations_unique'
+                   AND indexdef NOT LIKE '%size%') THEN
+          DROP INDEX idx_liquidations_unique;
+          CREATE UNIQUE INDEX idx_liquidations_unique ON liquidations(wallet_address, symbol, timestamp, size, price)
+            WHERE wallet_address IS NOT NULL;
+        END IF;
+      EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'liquidation index migration skipped: %', SQLERRM;
+      END $$;
     `);
 
     await client.query('COMMIT');

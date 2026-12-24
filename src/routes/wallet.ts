@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { query, queryOne } from '../db';
-import { bulkApi, FullAccount } from '../services/bulkApi';
+import { bulkApi, FullAccount, partialClosedHistory } from '../services/bulkApi';
 import { requireAuth } from '../middleware/auth';
 import { getCache, setCache, swrCache } from '../services/cache';
 import { resolveHierarchy } from '../services/accountResolver';
@@ -39,7 +39,21 @@ function netFullAccount(account: FullAccount): FullAccount {
     unrealizedPnl: p.unrealizedPnl || 0,
   }));
 
-  const m = (account.margin || {}) as Record<string, number> & FullAccount['margin'];
+  const raw = (account.margin || {}) as Record<string, number> & FullAccount['margin'];
+  // An account with isolated (ISO) accounts: its positions list includes their rows
+  // (folded back by foldIsoAccounts), so its totals use the agg* figures (this
+  // account + its ISO accounts) to match. The account's own pool stays on own*.
+  const hasIso = Array.isArray((account as any).isoAccounts) && (account as any).isoAccounts.length > 0;
+  const pick = (k: string) => { const a = raw[`agg${k[0].toUpperCase()}${k.slice(1)}`]; return hasIso && a !== undefined ? a : raw[k]; };
+  const m = {
+    ...raw,
+    ...(hasIso ? {
+      ownTotalMargin: raw.totalMargin, ownRealizedPnl: raw.realizedPnl, ownUnrealizedPnl: raw.unrealizedPnl,
+      totalMargin: pick('totalMargin'), availableMargin: pick('availableMargin'), marginUsed: pick('marginUsed'),
+      notional: pick('notional'), realizedPnl: pick('realizedPnl'), unrealizedPnl: pick('unrealizedPnl'),
+      fees: pick('fees'), funding: pick('funding'), transferableBalance: pick('transferableBalance'),
+    } : {}),
+  } as Record<string, number> & FullAccount['margin'];
   // BULK mainnet (v1.0.19) renamed the margin balance fields:
   //   totalBalance    -> totalMargin
   //   availableBalance -> availableMargin
@@ -425,7 +439,19 @@ router.get('/:address/funding', async (req: Request, res: Response) => {
       bySymbol[r.symbol] = (bySymbol[r.symbol] ?? 0) + r.payment;
     }
     const recent = [...rows].sort((a, b) => b.timestamp - a.timestamp).slice(0, 200);
-    res.json({ count: rows.length, paid, received, net: paid + received, bySymbol, recent });
+    // Every payment, bucketed by hour ([hourMs, sum]): small enough to send whole, and it lets
+    // the PnL calendar use real funding for wallets with more than 200 payments (it fell back
+    // to the snapshot curve before). `oldest` tells the page what period the rows cover; BULK
+    // trims very busy wallets' funding history, so the rows can start after the first trade.
+    const byHour = new Map<number, number>();
+    let oldest: number | null = null;
+    for (const r of rows) {
+      const h = Math.floor(r.timestamp / 3_600_000) * 3_600_000;
+      byHour.set(h, (byHour.get(h) ?? 0) + r.payment);
+      if (oldest === null || r.timestamp < oldest) oldest = r.timestamp;
+    }
+    const hourly = Array.from(byHour.entries()).sort((a, b) => a[0] - b[0]).map(([h, v]) => [h, Math.round(v * 1e6) / 1e6]);
+    res.json({ count: rows.length, paid, received, net: paid + received, bySymbol, recent, hourly, oldest });
   } catch (error: any) {
     res.status(500).json({ error: error.message || 'Failed to fetch funding' });
   }
@@ -869,32 +895,20 @@ router.get('/:address/closed-positions', async (req: Request, res: Response) => 
         closePrice,
         openedAt: toMs(openTs),
         closedAt: toMs(closeTs),
-        // GROSS realized PnL — closed positions only.
+        // NET realized PnL: the price move plus this trade's own fees and funding.
         //
-        // We previously netted `realizedPnl + fees + funding` per row,
-        // but live diagnosis (2026-05-23, wallet AWKS5eEs…zdQN with 689
-        // closed positions) showed BULK's per-position `fees` and
-        // `funding` fields are actually the WALLET'S CUMULATIVE
-        // lifetime totals as of the close moment, not the per-position
-        // contribution. Adding them per row inflated a +$25 trade into
-        // a -$9,500 "trade." So we now expose only gross realized PnL
-        // for closed-position display.
-        //
-        // The wallet's lifetime net PnL is correctly reflected at the
-        // live-margin level (account.margin.fees + funding) and on the
-        // indexer's `net_realized_pnl` field — both used elsewhere.
-        realizedPnl: Number(p.realizedPnl ?? p.pnl ?? p.realized_pnl ?? p.realized ?? 0),
-        // grossPnl alias kept for backward compat with frontend code
-        // that reads it for the breakdown popover. Same value as
-        // realizedPnl now.
+        // History: in May 2026 BULK's per-position `fees`/`funding` were the wallet's running
+        // lifetime totals, so we zeroed them. Re-verified 2026-12-24: they are now per
+        // position. Summed over every closed position they equal margin.fees / margin.funding
+        // to the cent (8hfg…: fees -6,911.56 = -6,911.56; 4nTW…: -981.15 = -981.15), and
+        // BULK's realizedPnl is the bare price move ((close - open) x size, exact on every row).
+        // Showing that alone made traders look far better than they did: 8hfg… showed
+        // +$1,528 across its trades while fees cost it $6,912.
+        realizedPnl: Number(p.realizedPnl ?? p.pnl ?? p.realized_pnl ?? p.realized ?? 0) + (Number(p.fees) || 0) + (Number(p.funding) || 0),
+        // The price move alone, for the breakdown popover (Gross, Fees, Funding, Net).
         grossPnl: Number(p.realizedPnl ?? p.pnl ?? p.realized_pnl ?? p.realized ?? 0),
-        // Per-position fees/funding from BULK are NOT reliable
-        // (wallet-cumulative; see comment above). Set to 0 so the
-        // frontend breakdown popover shows a clean "Gross +$X · Net +$X"
-        // without misleading fee numbers. The real lifetime fees live
-        // on margin.fees and are surfaced on the wallet's Overview rail.
-        fees: 0,
-        funding: 0,
+        fees: Number(p.fees) || 0,
+        funding: Number(p.funding) || 0,
         // Leverage isn't included on closed-position responses — BULK
         // only exposes it on the live position object.
         leverage: Number(p.leverage ?? p.lev ?? 0),
@@ -933,7 +947,10 @@ router.get('/:address/closed-positions', async (req: Request, res: Response) => 
     // be ordered, and BULK's response order isn't guaranteed.
     filtered.sort((a, b) => b.closedAt - a.closedAt);
 
-    const payload = { positions: filtered };
+    // partial: BULK cut this wallet's history short, so it only reaches back to oldestClosedAt.
+    const partial = partialClosedHistory.has(address);
+    const oldestClosedAt = filtered.length ? Math.min(...filtered.map((p: any) => Number(p.closedAt) || Infinity)) : null;
+    const payload = { positions: filtered, partial, oldestClosedAt: partial ? oldestClosedAt : null };
     await setCache(cacheKey, payload, 60);
     res.json(payload);
   } catch (error: any) {
@@ -1031,7 +1048,10 @@ router.get('/:address/liquidations', async (req: Request, res: Response) => {
       // the wallet's history almost certainly extends further back than
       // BULK is keeping. UI can hint at this so users don't think they're
       // seeing the complete record.
-      truncated: raw.length >= 5000,
+      // Also true when there are more events than were asked for (default 50): the tab used to
+      // show 50 of 226 with no hint (4nTW…).
+      truncated: raw.length >= 5000 || events.length > limit,
+      total: events.length,
     });
   } catch (error: any) {
     console.error('GET /wallet/:address/liquidations error:', error);
@@ -1080,16 +1100,34 @@ router.get('/:address/hierarchy', async (req: Request, res: Response) => {
     // balances move with mark price.
     const SUMMARY_TTL = 60;
     const summaries: Record<string, unknown> = {};
+    // BULK v1.0.35: each account's isolated (ISO) accounts, listed as their own rows.
+    const isoAccounts: { pubkey: string; symbol: string; parent: string }[] = [];
+    // An ISO account's summary, from the margin/positions BULK nests under isoAccounts[].
+    const isoSummary = (a: any) => {
+      const m = a?.margin ?? {};
+      const pos: any[] = Array.isArray(a?.positions) ? a.positions : [];
+      return {
+        totalBalance: Number(m.totalBalance ?? m.totalMargin) || 0,
+        availableBalance: Number(m.availableBalance ?? m.availableMargin) || 0,
+        marginUsed: Number(m.marginUsed) || 0,
+        notional: Number(m.notional ?? pos.reduce((x: number, p: any) => x + (Number(p.notional) || 0), 0)) || 0,
+        unrealizedPnl: Number(m.unrealizedPnl ?? pos.reduce((x: number, p: any) => x + (Number(p.unrealizedPnl) || 0), 0)) || 0,
+        realizedPnl: (Number(m.realizedPnl) || 0) + (Number(m.fees) || 0) + (Number(m.funding) || 0),
+        positionsCount: pos.filter((p: any) => Number(p.size)).length,
+      };
+    };
     await Promise.all(
       pubkeys.map(async (pk) => {
-        const cacheKey = `wallet:summary:${pk}`;
-        const cached = await getCache<unknown>(cacheKey);
+        const cacheKey = `wallet:summary:v2:${pk}`;
+        const cached = await getCache<{ summary: unknown; iso: { pubkey: string; symbol: string; summary: unknown }[] }>(cacheKey);
         if (cached) {
-          summaries[pk] = cached;
+          summaries[pk] = cached.summary;
+          for (const i of cached.iso) { isoAccounts.push({ pubkey: i.pubkey, symbol: i.symbol, parent: pk }); summaries[i.pubkey] = i.summary; }
           return;
         }
         const acc = await bulkApi.getFullAccount(pk);
         if (!acc) return;
+        const iso = (acc.isoAccounts ?? []).filter((a) => a?.pubkey).map((a) => ({ pubkey: String(a.pubkey), symbol: String(a.symbol ?? ''), summary: isoSummary(a) }));
         // Net at the API boundary — same semantics as the main GET handler.
         // Hierarchy banner shows per-account "current PnL" and that's now
         // the user-facing net value, including the fees/funding components.
@@ -1112,14 +1150,17 @@ router.get('/:address/hierarchy', async (req: Request, res: Response) => {
             0,
           unrealizedPnl: netUnrealized,
           realizedPnl: netRealized,
-          positionsCount: acc.positions?.length ?? 0,
+          // This account's own pool only: its ISO accounts' rows (folded into
+          // positions) are counted on their own rows below.
+          positionsCount: acc.positions?.filter((p: any) => !p.iso).length ?? 0,
         };
-        await setCache(cacheKey, summary, SUMMARY_TTL);
+        await setCache(cacheKey, { summary, iso }, SUMMARY_TTL);
         summaries[pk] = summary;
+        for (const i of iso) { isoAccounts.push({ pubkey: i.pubkey, symbol: i.symbol, parent: pk }); summaries[i.pubkey] = i.summary; }
       })
     );
 
-    res.json({ ...hierarchy, summaries });
+    res.json({ ...hierarchy, isoAccounts, summaries });
   } catch (error: any) {
     console.error('Hierarchy lookup failed:', error);
     res.status(500).json({ error: error.message || 'Failed to fetch hierarchy' });

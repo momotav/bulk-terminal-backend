@@ -1,3 +1,4 @@
+import { SYSTEM_WALLET_ADDRESSES } from './systemWallets';
 import { query } from '../db';
 import { getCache, setCache } from './cache';
 
@@ -73,13 +74,19 @@ class LeaderboardService {
       }
       
       // For time-based, use latest snapshot for each wallet
+      // PnL over the window = total now minus total at the window start (first snapshot in it),
+      // where total = pnl + unrealized_pnl (pnl holds realized + fees + funding). It used to
+      // return each wallet's latest LIFETIME figure, so 24h and 7d were identical. Rows written
+      // before the snapshot-writer fix stored the total in pnl; they age out of each window.
       const rows = await query<{ wallet_address: string; pnl: number }>(
-        `SELECT DISTINCT ON (wallet_address)
-          wallet_address,
-          pnl + unrealized_pnl as pnl
-         FROM trader_snapshots
-         WHERE 1=1 ${timeFilter} ${excludeFilter}
-         ORDER BY wallet_address, timestamp DESC`,
+        `SELECT wallet_address, (last_total - first_total) AS pnl FROM (
+           SELECT wallet_address,
+             (ARRAY_AGG(pnl + unrealized_pnl ORDER BY timestamp DESC))[1] AS last_total,
+             (ARRAY_AGG(pnl + unrealized_pnl ORDER BY timestamp ASC))[1] AS first_total
+           FROM trader_snapshots
+           WHERE 1=1 ${timeFilter} ${excludeFilter}
+           GROUP BY wallet_address
+         ) w`,
         []
       );
       
@@ -171,15 +178,17 @@ class LeaderboardService {
         total_notional: number; 
         positions_count: number;
       }>(
-        `SELECT DISTINCT ON (wallet_address)
-          wallet_address,
-          total_notional,
-          positions_count
-         FROM trader_snapshots
-         WHERE total_notional > 0 
-           AND timestamp > NOW() - INTERVAL '24 hours'
-           ${excludeFilter}
-         ORDER BY wallet_address, timestamp DESC`
+        // Latest snapshot per wallet FIRST, then drop the flat ones. Filtering total_notional > 0
+        // before DISTINCT ON picked each wallet's last NON-ZERO snapshot, so a position closed
+        // hours ago stayed on the board (CAKw at $242K with nothing open).
+        `SELECT wallet_address, total_notional, positions_count FROM (
+           SELECT DISTINCT ON (wallet_address) wallet_address, total_notional, positions_count
+           FROM trader_snapshots
+           WHERE timestamp > NOW() - INTERVAL '24 hours'
+             ${excludeFilter}
+           ORDER BY wallet_address, timestamp DESC
+         ) latest
+         WHERE total_notional > 0`
       );
       
       // Sort by notional and limit
@@ -389,9 +398,15 @@ class LeaderboardService {
 
       const stats = walletStats[0];
 
+      // Rank and total over the SAME set the boards show: no system wallets (the liquidation
+      // engine ranked #3 on PnL here), none of the excluded wallets, and only wallets that
+      // traded. Before, the rank counted everyone and the total only traders with volume:
+      // "#1,757 of 1,397".
+      const popSql = `total_volume > 0 AND wallet_address <> ALL($2::text[]) ${this.getExcludedFilter()}`;
+      const notCounted = SYSTEM_WALLET_ADDRESSES;
       // Get total count of traders for context
       const totalCountResult = await query<{ count: number }>(
-        `SELECT COUNT(*) as count FROM traders WHERE total_volume > 0`
+        `SELECT COUNT(*) as count FROM traders WHERE ${popSql.replace('$2', '$1')}`, [notCounted]
       );
       const totalTraders = parseInt(totalCountResult[0]?.count as any) || 0;
 
@@ -399,8 +414,8 @@ class LeaderboardService {
       const volumeRankResult = await query<{ rank: number }>(
         `SELECT COUNT(*) + 1 as rank 
          FROM traders 
-         WHERE total_volume > $1`,
-        [stats.total_volume]
+         WHERE total_volume > $1 AND ${popSql}`,
+        [stats.total_volume, notCounted]
       );
       const volumeRank = parseInt(volumeRankResult[0]?.rank as any) || 0;
 
@@ -408,8 +423,8 @@ class LeaderboardService {
       const pnlRankResult = await query<{ rank: number }>(
         `SELECT COUNT(*) + 1 as rank 
          FROM traders 
-         WHERE total_pnl > $1`,
-        [stats.total_pnl]
+         WHERE total_pnl > $1 AND ${popSql}`,
+        [stats.total_pnl, notCounted]
       );
       const pnlRank = parseInt(pnlRankResult[0]?.rank as any) || 0;
 
@@ -417,8 +432,8 @@ class LeaderboardService {
       const tradesRankResult = await query<{ rank: number }>(
         `SELECT COUNT(*) + 1 as rank 
          FROM traders 
-         WHERE total_trades > $1`,
-        [stats.total_trades]
+         WHERE total_trades > $1 AND ${popSql}`,
+        [stats.total_trades, notCounted]
       );
       const tradesRank = parseInt(tradesRankResult[0]?.rank as any) || 0;
 
@@ -426,8 +441,8 @@ class LeaderboardService {
       const liqRankResult = await query<{ rank: number }>(
         `SELECT COUNT(*) + 1 as rank 
          FROM traders 
-         WHERE liquidation_value > $1`,
-        [stats.liquidation_value]
+         WHERE liquidation_value > $1 AND ${popSql}`,
+        [stats.liquidation_value, notCounted]
       );
       const liqRank = parseInt(liqRankResult[0]?.rank as any) || 0;
 

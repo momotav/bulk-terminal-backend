@@ -101,7 +101,10 @@ async function enrichOnce(): Promise<void> {
           await query(
             `INSERT INTO trader_snapshots (wallet_address, pnl, unrealized_pnl, positions_count, total_notional, total_balance)
              VALUES ($1, $2, $3, $4, $5, $6)`,
-            [wallet_address, netPnl, m.unrealizedPnl || 0, positions.length, totalNotional, Number.isFinite(m.totalBalance) ? m.totalBalance : null]
+            // pnl = realized + fees + funding, unrealized in its own column: the same meaning the
+            // WS writer (wsListener) uses. This job used to store the TOTAL (incl. unrealized)
+            // here, so the wallet PnL curve couldn't tell rows apart and counted unrealized twice.
+            [wallet_address, (m.realizedPnl || 0) + (m.fees || 0) + (m.funding || 0), m.unrealizedPnl || 0, positions.length, totalNotional, Number.isFinite(m.totalBalance) ? m.totalBalance : null]
           );
           updated++;
         }

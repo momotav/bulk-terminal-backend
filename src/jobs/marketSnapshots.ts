@@ -1,13 +1,16 @@
 // Every 5 minutes, per market:
 //   • liquidity_snapshots — spread, ±2% depth and the round-trip cost of trading
 //     $10K / $100K / $1M (walk the book; past its 20 levels, BULK's own impact
-//     curve from the WS). One /l2book call per market per run, paced.
+//     curve from the WS), and the depth within ±10/25/50/100 bp of the mid read
+//     from that curve (services/bookDepth). One /l2book call per market per run, paced.
 //   • positioning_snapshots — where the top traders stand (long/short notional,
 //     counts, average entries, top-5 concentration), from the live account stream.
 //     No BULK calls.
 // Kept for good: a few rows per market per 5 min.
 
 import { query } from '../db';
+import { bandDepths, bandsFromBook, roundTrip, type Band } from '../services/bookDepth';
+import { fullBook } from '../services/execQuality';
 import { getCache } from '../services/cache';
 import { getActiveSymbols } from '../services/markets';
 import { allLiveAccounts } from '../services/accountStream';
@@ -21,7 +24,7 @@ const PACE_MS = 350;
 const SIZES = [10_000, 100_000, 1_000_000] as const;
 
 type Level = { px: number; sz: number };
-type ImpactSide = { logMin: number; logRange: number; bps: number[] } | null;
+import type { ImpactSide } from '../services/bookDepth';
 
 function impactBps(side: ImpactSide, size: number): number | null {
   if (!side || !side.bps.length || !(size > 0) || !(side.logRange > 0)) return null;
@@ -44,6 +47,28 @@ function walk(levels: Level[], mid: number, usd: number): number | null {
 
 async function liquidity(symbols: string[], ts: Date): Promise<void> {
   for (const symbol of symbols) {
+    // Preferred: BULK's whole live book (kept by services/execQuality from l2Delta), so
+    // spread, depth and cost are counted level by level. No BULK call needed.
+    const fb = fullBook(symbol);
+    if (fb) {
+      try {
+        const bands = bandsFromBook(fb.bids, fb.asks, fb.mid);
+        const spread = ((fb.asks[0].px - fb.bids[0].px) / fb.mid) * 1e4;
+        const lo = fb.mid * 0.98, hi = fb.mid * 1.02;
+        const bid2 = fb.bids.reduce((t, l) => (l.px >= lo ? t + l.px * l.sz : t), 0);
+        const ask2 = fb.asks.reduce((t, l) => (l.px <= hi ? t + l.px * l.sz : t), 0);
+        const r2 = (v: number) => Math.round(v * 100) / 100;
+        await query(
+          `INSERT INTO liquidity_snapshots (ts, symbol, mid, spread_bps, bid_depth_2pct, ask_depth_2pct, cost_10k, cost_100k, cost_1m,
+             bid_10bp, ask_10bp, bid_25bp, ask_25bp, bid_50bp, ask_50bp, bid_100bp, ask_100bp)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) ON CONFLICT DO NOTHING`,
+          [ts, symbol, fb.mid, spread, r2(bid2), r2(ask2),
+            roundTrip(fb.bids, fb.asks, fb.mid, 10_000), roundTrip(fb.bids, fb.asks, fb.mid, 100_000), roundTrip(fb.bids, fb.asks, fb.mid, 1_000_000),
+            r2(bands[10].bid), r2(bands[10].ask), r2(bands[25].bid), r2(bands[25].ask), r2(bands[50].bid), r2(bands[50].ask), r2(bands[100].bid), r2(bands[100].ask)],
+        );
+      } catch { /* fall through to nothing: next run retries */ }
+      continue;
+    }
     try {
       const book = await loadOrderBook(symbol, 20);
       const mid = Number(book?.stats?.mid);
@@ -55,10 +80,14 @@ async function liquidity(symbols: string[], ts: Date): Promise<void> {
         const sell = walk(book.bids ?? [], mid, usd) ?? impactBps(curve?.book?.sell ?? null, usd / mid);
         return buy !== null && sell !== null ? buy + sell : null;
       });
+      const bands = bandDepths(curve?.book, mid);
+      const b = (k: Band, side: 'bid' | 'ask') => (bands ? Math.round(bands[k][side] * 100) / 100 : null);
       await query(
-        `INSERT INTO liquidity_snapshots (ts, symbol, mid, spread_bps, bid_depth_2pct, ask_depth_2pct, cost_10k, cost_100k, cost_1m)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING`,
-        [ts, symbol, mid, book.stats.spreadBps ?? null, book.stats.bidDepth2pctUsd ?? null, book.stats.askDepth2pctUsd ?? null, cost[0], cost[1], cost[2]],
+        `INSERT INTO liquidity_snapshots (ts, symbol, mid, spread_bps, bid_depth_2pct, ask_depth_2pct, cost_10k, cost_100k, cost_1m,
+           bid_10bp, ask_10bp, bid_25bp, ask_25bp, bid_50bp, ask_50bp, bid_100bp, ask_100bp)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) ON CONFLICT DO NOTHING`,
+        [ts, symbol, mid, book.stats.spreadBps ?? null, book.stats.bidDepth2pctUsd ?? null, book.stats.askDepth2pctUsd ?? null, cost[0], cost[1], cost[2],
+          b(10, 'bid'), b(10, 'ask'), b(25, 'bid'), b(25, 'ask'), b(50, 'bid'), b(50, 'ask'), b(100, 'bid'), b(100, 'ask')],
       );
     } catch { /* one market missing a snapshot is fine */ }
     await new Promise((r) => setTimeout(r, PACE_MS));

@@ -257,24 +257,26 @@ async function aggregateDailyStats(): Promise<void> {
     // Calculate new users (first-time traders) for recent days
     await query(`
       WITH first_trades AS (
-        -- First appearance of a wallet on EITHER fill side (taker or maker).
-        SELECT p.addr AS wallet_address, DATE(MIN(timestamp)) as first_day
-        FROM trades
-        CROSS JOIN LATERAL unnest(ARRAY[wallet_address, counterparty]) AS p(addr)
-        WHERE p.addr IS NOT NULL
-        GROUP BY p.addr
+        -- First day we ever saw the wallet, from traders.first_seen (kept for good). It used
+        -- to be MIN(timestamp) over the trades table, which only holds ~2 days, so every
+        -- returning trader counted as new: cumulative "new users" hit 31,756 against BULK's
+        -- 20,938 accounts.
+        SELECT wallet_address, DATE(first_seen) AS first_day
+        FROM traders
+        WHERE first_seen IS NOT NULL
       ),
       daily_new AS (
         SELECT first_day, COUNT(*) as new_users
         FROM first_trades
-        WHERE first_day >= $1
         GROUP BY first_day
       )
+      -- Every day, not just recent ones: days counted the old way get corrected too.
       UPDATE daily_unique_traders d
-      SET new_users = dn.new_users
-      FROM daily_new dn
-      WHERE d.day = dn.first_day
-    `, [yesterday]);
+      SET new_users = COALESCE(dn.new_users, 0)
+      FROM daily_unique_traders d2
+      LEFT JOIN daily_new dn ON dn.first_day = d2.day
+      WHERE d.day = d2.day
+    `);
     
     // Calculate cumulative users
     await query(`

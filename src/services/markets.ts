@@ -63,6 +63,7 @@ export type AssetClass = 'crypto' | 'stock';
 
 export const STOCK_COINS: readonly string[] = [
   'NVDA', 'TSLA', 'MSTR', 'MU', 'SNDK', 'SKHYNIX', 'CRCL', 'SPACEX', 'US500', 'SOXL', 'QQQ', 'ANT', 'AAPL', 'META',
+  'NET', // Cloudflare: priced to 3 decimals like the other stocks; was falling through to crypto
 ];
 const STOCK_SET = new Set(STOCK_COINS);
 
@@ -78,6 +79,14 @@ export function classifyCoin(symbolOrCoin: string): AssetClass {
 // current request's network — so the cache MUST be keyed by network too,
 // otherwise whichever network warms the cache first is served to both.
 const cache = new Map<NetworkId, { symbols: string[]; expiresAt: number }>();
+/** Each market's status from /exchangeInfo (TRADING, CLOSED, SUSPENDED...). */
+const statusBySymbol = new Map<string, string>();
+/** False only for markets BULK lists as not trading (closed / suspended). Live views use it
+ *  to drop them: they showed a fake 24h change and an empty book. History keeps them. */
+export function isTradingSymbol(symbol: string): boolean {
+  const st = statusBySymbol.get(symbol);
+  return st === undefined || st === 'TRADING';
+}
 const inflight = new Map<NetworkId, Promise<string[]>>();
 
 interface ExchangeInfoMarket {
@@ -103,6 +112,7 @@ async function fetchFromBulk(): Promise<string[]> {
       // against weird/internal entries with an explicit symbol check above is
       // enough.
       symbols.push(item.symbol);
+      if (typeof item.status === 'string') statusBySymbol.set(item.symbol, item.status);
     }
   }
   if (symbols.length === 0) {

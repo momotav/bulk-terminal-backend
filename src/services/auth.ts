@@ -1,8 +1,14 @@
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import { randomBytes } from 'crypto';
 import { query, queryOne } from '../db';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'change-this-secret-in-production';
+// Never a known default: with JWT_SECRET unset, anyone could sign tokens with the string that
+// used to sit here. A random per-boot secret keeps the server up (sessions just end on restart).
+const JWT_SECRET = process.env.JWT_SECRET || (() => {
+  console.warn('[auth] JWT_SECRET is not set: using a random secret for this run. Set it in .env.');
+  return randomBytes(48).toString('hex');
+})();
 const JWT_EXPIRES_IN = '7d';
 
 export interface User {

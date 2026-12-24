@@ -1,3 +1,4 @@
+import { adminAllowed } from '../services/adminToken';
 // ----------------------------------------------------------------------------
 // Pre-deposit analytics routes
 //
@@ -803,10 +804,7 @@ router.get('/debug', async (_req: Request, res: Response) => {
 // drain restarts instead of staying stuck on a partial count. Clears the
 // table and the cursor. Guarded by a token to avoid accidental wipes.
 router.post('/reset', async (req: Request, res: Response) => {
-  const token = req.query.token as string;
-  if (token !== (process.env.PREDEPOSIT_RESET_TOKEN || 'bulkstats-reset')) {
-    return res.status(403).json({ error: 'forbidden' });
-  }
+  if (!adminAllowed(req, 'PREDEPOSIT_RESET_TOKEN')) return res.status(404).json({ error: 'Not found' });
   try {
     await query(`TRUNCATE predeposit_transfers`);
     await query(

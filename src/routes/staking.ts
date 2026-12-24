@@ -1,3 +1,4 @@
+import { adminAllowed } from '../services/adminToken';
 // ----------------------------------------------------------------------------
 // Staking analytics routes
 //
@@ -332,8 +333,7 @@ router.get('/bulksol/status', async (_req: Request, res: Response) => {
 
 // ---- BulkSOL: reset + re-walk history (token-guarded) ---------------------
 router.post('/bulksol/reset', async (req: Request, res: Response) => {
-  const token = req.query.token || req.headers['x-reset-token'];
-  if (token !== 'bulkstats-reset') return res.status(403).json({ error: 'forbidden' });
+  if (!adminAllowed(req, 'STAKING_RESET_TOKEN')) return res.status(404).json({ error: 'Not found' });
   try {
     await resetBulkSolHistory();
     res.json({ ok: true, message: 'BulkSOL history cleared — re-walking from scratch' });
@@ -345,8 +345,7 @@ router.post('/bulksol/reset', async (req: Request, res: Response) => {
 
 // ---- BulkSOL: parser diagnostics (token-guarded) ---------------------------
 router.get('/bulksol/debug', async (req: Request, res: Response) => {
-  const token = req.query.token || req.headers['x-reset-token'];
-  if (token !== 'bulkstats-reset') return res.status(403).json({ error: 'forbidden' });
+  if (!adminAllowed(req, 'STAKING_RESET_TOKEN')) return res.status(404).json({ error: 'Not found' });
   try {
     const n = Math.min(Number(req.query.n) || 5, 10);
     const sample = await debugSample(n);

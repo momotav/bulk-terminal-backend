@@ -22,6 +22,30 @@ console.log('[Privy] =========================================');
 // Initialize Privy client for server-side verification
 const privy = new PrivyClient(PRIVY_APP_ID, PRIVY_APP_SECRET);
 
+/**
+ * The accounts this Privy user has actually linked (proven by Privy, not claimed in a
+ * request body). Wallet binding and the X identity shown publicly on a wallet must come
+ * from here: before, /auth bound any wallet address sent in the body (and moved an
+ * existing wallet's profile to the caller), and /link/twitter stored any handle, name and
+ * avatar sent, which /wallet/:address, /wallets/batch and /search then served to everyone.
+ * Cached briefly; on failure we refuse (fail closed) rather than trust the body.
+ */
+const linkCache = new Map<string, { at: number; wallets: Set<string>; twitter: { id: string; handle: string | null; name: string | null; avatar: string | null } | null }>();
+async function privyLinks(privyUserId: string) {
+  const hit = linkCache.get(privyUserId);
+  if (hit && Date.now() - hit.at < 60_000) return hit;
+  const user = await privy.getUser(privyUserId);
+  const wallets = new Set<string>();
+  let twitter: { id: string; handle: string | null; name: string | null; avatar: string | null } | null = null;
+  for (const a of (user.linkedAccounts ?? []) as any[]) {
+    if (a.type === 'wallet' && typeof a.address === 'string') wallets.add(a.address);
+    if (a.type === 'twitter_oauth') twitter = { id: String(a.subject), handle: a.username ?? null, name: a.name ?? null, avatar: a.profilePictureUrl ?? null };
+  }
+  const out = { at: Date.now(), wallets, twitter };
+  linkCache.set(privyUserId, out);
+  return out;
+}
+
 // Middleware to verify Privy token
 async function verifyPrivyToken(req: Request, res: Response, next: Function) {
   const startTime = Date.now();
@@ -87,6 +111,17 @@ router.post('/auth', verifyPrivyToken, async (req: Request, res: Response) => {
     const { walletAddress, email } = req.body;
 
     console.log('[Users] Auth request:', { privyUserId, walletAddress, email });
+
+    if (walletAddress) {
+      let links;
+      try { links = await privyLinks(privyUserId); } catch (e) {
+        console.error('[Users] Privy lookup failed:', e);
+        return res.status(503).json({ error: 'Could not verify the wallet right now, please retry' });
+      }
+      if (!links.wallets.has(walletAddress)) {
+        return res.status(403).json({ error: 'That wallet is not linked to your login' });
+      }
+    }
 
     // For email-only users, walletAddress may be null
     const hasWallet = !!walletAddress;
@@ -251,7 +286,14 @@ router.get('/me', verifyPrivyToken, async (req: Request, res: Response) => {
 router.post('/link/twitter', verifyPrivyToken, async (req: Request, res: Response) => {
   try {
     const privyUserId = (req as any).privyUserId;
-    const { twitterId, twitterHandle, twitterName, twitterAvatar } = req.body;
+    // The X account comes from Privy's linked accounts, never from the request body.
+    let links;
+    try { links = await privyLinks(privyUserId); } catch (e) {
+      console.error('[Users] Privy lookup failed:', e);
+      return res.status(503).json({ error: 'Could not verify the X account right now, please retry' });
+    }
+    if (!links.twitter) return res.status(403).json({ error: 'No X account is linked to your login' });
+    const { id: twitterId, handle: twitterHandle, name: twitterName, avatar: twitterAvatar } = links.twitter;
 
     console.log('[Users] Link Twitter:', { privyUserId, twitterHandle });
 
@@ -626,15 +668,7 @@ router.post('/wallets/batch', async (req: Request, res: Response) => {
 });
 
 // GET /api/users/debug - Debug endpoint to check Privy config (remove in production)
-router.get('/debug', async (req: Request, res: Response) => {
-  res.json({
-    privy_app_id_set: !!PRIVY_APP_ID,
-    privy_app_id_preview: PRIVY_APP_ID ? PRIVY_APP_ID.slice(0, 8) + '...' : null,
-    privy_secret_set: !!PRIVY_APP_SECRET,
-    privy_secret_length: PRIVY_APP_SECRET?.length || 0,
-    privy_verification_key_set: !!PRIVY_VERIFICATION_KEY,
-    timestamp: new Date().toISOString()
-  });
-});
+// (A public /debug route used to report Privy config details here. Removed: it leaked
+// the app id prefix and secret length to anyone.)
 
 export default router;

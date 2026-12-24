@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { query } from '../db';
 import { getCache, setCache, swrCache } from '../services/cache';
-import { getActiveSymbols, classifyCoin, type AssetClass } from '../services/markets';
+import { isTradingSymbol, getActiveSymbols, classifyCoin, type AssetClass } from '../services/markets';
 import { buildAdditiveRow, coinFromSymbol, zeroCoinDict } from '../services/coinShape';
 import { filterOutSystemWallets, SYSTEM_WALLET_ADDRESSES } from '../services/systemWallets';
 import { bulkFetch } from '../services/bulkAuth';
@@ -11,6 +11,8 @@ import { accountStreamStatus } from '../services/accountStream';
 import { getRequestNetwork } from '../services/networkContext';
 import { buildCohorts, liveWallets, positionChanges, type CohortKind } from '../services/cohorts';
 import { flowSeries, flowSummary } from '../services/orderFlow';
+import { bandDepths, bandsFromBook, roundTrip, type ImpactSide } from '../services/bookDepth';
+import { fullBook, liveExecHours, wallSnapshot } from '../services/execQuality';
 
 const router = Router();
 
@@ -603,7 +605,23 @@ router.get('/dashboard-sparklines', async (req: Request, res: Response) => {
       ]);
 
       const vol = nums(volRows);
-      const oi = nums(oiRows).map((n) => n * OI_SIDE_FACTOR);
+      /** Hour -> summed value for one asset class, or every market when class is null. */
+      const hourly = (rows: { h: Date; symbol: string; v: string }[], cls: AssetClass | null) => {
+        const out = new Map<number, number>();
+        for (const r of rows) {
+          if (cls && classifyCoin(r.symbol) !== cls) continue;
+          const t = new Date(r.h).getTime();
+          out.set(t, (out.get(t) || 0) + (Number(r.v) || 0));
+        }
+        return out;
+      };
+      // Exchange OI per hour = the SUM over markets (each market's hourly average). The old
+      // series averaged across markets, so the card drew ~$270K for an $11M exchange and its
+      // "24h %" swung with how many markets snapshotted. The current hour is partial: dropped.
+      const oiByHour = hourly(classOiRows, null);
+      const hourNow = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+      const oi = Array.from(oiByHour.keys()).sort((a, b) => a - b).filter((t) => t < hourNow).map((t) => (oiByHour.get(t) || 0) * OI_SIDE_FACTOR);
+      void oiRows;
       const dau = nums(dauRows);
       const liq = nums(liqRows);
 
@@ -615,16 +633,6 @@ router.get('/dashboard-sparklines', async (req: Request, res: Response) => {
         high: s.length ? Math.max(...s) : null,
       });
 
-      /** Hour -> summed value for one asset class, or every market when class is null. */
-      const hourly = (rows: { h: Date; symbol: string; v: string }[], cls: AssetClass | null) => {
-        const out = new Map<number, number>();
-        for (const r of rows) {
-          if (cls && classifyCoin(r.symbol) !== cls) continue;
-          const t = new Date(r.h).getTime();
-          out.set(t, (out.get(t) || 0) + (Number(r.v) || 0));
-        }
-        return out;
-      };
       const volAll = hourly(classVolRows, null);
       const byClass = Object.fromEntries((['crypto', 'stock'] as const).map((cls) => {
         const oiByHour = hourly(classOiRows, cls);
@@ -1481,43 +1489,25 @@ router.get('/trades-chart', async (req: Request, res: Response) => {
     // SWR — see volume-chart-api above. All-time rebuild is a multi-
     // second DB scan; stale-serve means no request ever waits for it.
     const result = await swrCache(cacheKey, isAllTime ? 3600 : 60, async () => {
-    // Get total trades count ONLY from BULK API start date onwards (for chart alignment)
-    const totalResult = await query<{ total: string }>(`
-      SELECT COUNT(*) as total FROM trades WHERE timestamp >= '${BULK_API_START}'
+    // Daily trade COUNTS per market from daily_stats (kept for good), not the `trades` table:
+    // that one is pruned to 2 days, so "All" drew 3 bars, and transformToChartData plotted
+    // its `volume` column (dollars) as the count (Dec 23: 36,689,759 "trades" vs 38,144).
+    const visibleRows = await query<{ day: string; symbol: string; trade_count: string }>(`
+      SELECT day, symbol, SUM(trade_count) AS trade_count
+      FROM daily_stats
+      WHERE network = 'mainnet' AND symbol IS NOT NULL
+        AND day >= GREATEST('${BULK_API_START}'::date, ${isAllTime ? `'${BULK_API_START}'::date` : `(NOW() - INTERVAL '${hours} hours')::date`})
+      GROUP BY day, symbol
+      ORDER BY day ASC
     `);
-    const totalAllTime = parseFloat(totalResult[0]?.total || '0');
-    
-    // Calculate the effective start time (max of user's requested period and BULK API start)
-    const requestedStart = isAllTime ? BULK_API_START : `NOW() - INTERVAL '${hours} hours'`;
-    
-    // Get visible period data (always filtered to BULK API start at minimum)
-    const visibleRows = await Promise.race([
-      query(`
-        SELECT 
-          date_trunc('day', timestamp) as day,
-          symbol,
-          COUNT(*) as trade_count,
-          SUM(value) as volume
-        FROM trades
-        WHERE timestamp >= GREATEST('${BULK_API_START}'::timestamp, ${isAllTime ? `'${BULK_API_START}'::timestamp` : `NOW() - INTERVAL '${hours} hours'`})
-        GROUP BY date_trunc('day', timestamp), symbol
-        ORDER BY day ASC
-      `),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Query timeout')), 8000))
-    ]) as any[];
-    
-    // Calculate visible sum (count)
     let visibleSum = 0;
-    for (const row of visibleRows) {
-      visibleSum += parseFloat(row.trade_count || 0);
-    }
+    for (const row of visibleRows) visibleSum += parseFloat(row.trade_count || '0');
+    // The cumulative line starts from every trade before the window (same counter as the
+    // "Trades, all time" KPI), so it ends on that KPI instead of a dollar figure.
+    const g = await query<{ total: string }>(`SELECT (total_trades_baseline + total_trades_since_baseline) AS total FROM global_stats WHERE id = 1`).catch(() => []);
+    const totalAllTime = parseFloat(g[0]?.total || '0');
+    const historicalCumulative = isAllTime ? 0 : Math.max(0, totalAllTime - visibleSum);
 
-    // Historical = total (from BULK start) - visible period
-    const historicalCumulative = totalAllTime - visibleSum;
-
-    // Daily trade COUNTS. transformToChartData fills the per-coin fields with
-    // `volume` (it prefers volume over trade_count), so the "Trades" KPI card
-    // can't derive counts from `data` — expose them separately here.
     const countsByDay = new Map<string, number>();
     for (const row of visibleRows) {
       const dayKey = new Date(row.day).toISOString();
@@ -1795,30 +1785,21 @@ router.get('/stats', async (req: Request, res: Response) => {
   }
   
   try {
-    // Get BULK API stats for volume
-    let totalVolume = 0;
-    try {
-      const statsRes = await bulkFetch(`${BULK_API_BASE}/stats?period=all`);
-      if (statsRes.ok) {
-        const bulkStats = await statsRes.json() as BulkStatsResponse;
-        if (bulkStats?.markets && bulkStats.markets.length > 0) {
-          for (const market of bulkStats.markets) {
-            totalVolume += market.quoteVolume || 0;
-          }
+    // 24h volume from the live WebSocket totals (no BULK call). It used to ask BULK for
+    // /stats?period=all, which BULK doesn't support, and then fell back to one /ticker call
+    // per market (42 calls on every 20s cache miss), against the no-REST-fan-out rule.
+    // Fallback: BULK's own /stats?period=1d total (one call).
+    let totalVolume = liveExchangeTotals((await getActiveSymbols()).filter(isTradingSymbol))?.volume24h ?? 0;
+    if (!(totalVolume > 0)) {
+      try {
+        const statsRes = await bulkFetch(`${BULK_API_BASE}/stats?period=1d`);
+        if (statsRes.ok) {
+          const bulkStats = await statsRes.json() as BulkStatsResponse;
+          totalVolume = bulkStats?.volume?.totalUsd || 0;
         }
-        if (bulkStats?.volume?.totalUsd && bulkStats.volume.totalUsd > 0) {
-          totalVolume = bulkStats.volume.totalUsd;
-        }
+      } catch (e) {
+        console.error('Failed to fetch BULK stats for volume:', e);
       }
-    } catch (e) {
-      console.error('Failed to fetch BULK stats for volume:', e);
-    }
-    
-    // FALLBACK: If /stats returned 0, fetch from tickers
-    if (totalVolume === 0) {
-      console.log('⚠️ /stats returned 0 volume, falling back to tickers...');
-      const tickerStats = await fetchTickersForStats();
-      totalVolume = tickerStats.volume24h;
     }
 
     // Total trade count comes from the persistent global_stats counter
@@ -2008,8 +1989,9 @@ const lastGoodTickers = new Map<string, BulkTicker & { symbol?: string }>();
 
 router.get('/tickers-bulk', async (req: Request, res: Response) => {
   try {
-    // Use live symbol list so new markets appear automatically.
-    const symbols = await getActiveSymbols();
+    // Use live symbol list so new markets appear automatically; closed and suspended
+    // markets are left out of this live view (history endpoints still include them).
+    const symbols = (await getActiveSymbols()).filter(isTradingSymbol);
     // Live stream first: BULK pushes every market over the WebSocket, so the table
     // needs no HTTP call per market. The REST fan-out below is only for when the
     // stream is stale, and is single-flighted so concurrent viewers share it.
@@ -2424,7 +2406,9 @@ router.get('/liquidations/chart', async (req: Request, res: Response) => {
       short_count: string;
     }>(`
       SELECT 
-        DATE_TRUNC('${bucket.split(' ')[1]}', timestamp) as time_bucket,
+        -- date_bin honours the bucket size: DATE_TRUNC('minutes'...) made 15-minute buckets
+        -- 1-minute ones and DATE_TRUNC('hours') made 4h/12h buckets hourly.
+        date_bin('${bucket}'::interval, timestamp, TIMESTAMP '2001-01-01') as time_bucket,
         COALESCE(SUM(CASE WHEN side = 'long' THEN value ELSE 0 END), 0) as long_value,
         COALESCE(SUM(CASE WHEN side = 'short' THEN value ELSE 0 END), 0) as short_value,
         COUNT(CASE WHEN side = 'long' THEN 1 END) as long_count,
@@ -3005,6 +2989,207 @@ router.get('/liquidity-history', async (req: Request, res: Response) => {
   } catch (e: any) { res.status(500).json({ error: e.message || 'liquidity history failed' }); }
 });
 
+// GET /analytics/liquidity-overview?days=30 — the Liquidity page in one call:
+//   • markets: every market now — spread, round-trip cost at $10K/$100K/$1M (latest
+//     5-min snapshot) and the depth within ±10/25/50/100 bp, read live from BULK's
+//     full-book impact curve (services/bookDepth);
+//   • daily: per market per UTC day, the average of the same figures (band depth
+//     only from the day the recorder started storing it);
+//   • byHour: per market per UTC hour of day over the last 14 days (when is BULK deepest).
+// Groups: Majors (BTC/ETH/SOL), Stocks and RWA (the curated stock list), Alts.
+const MAJORS = new Set(['BTC', 'ETH', 'SOL']);
+const groupOf = (symbol: string): 'majors' | 'stocks' | 'alts' => {
+  const coin = symbol.replace(/-USD$/i, '');
+  return MAJORS.has(coin) ? 'majors' : classifyCoin(coin) === 'stock' ? 'stocks' : 'alts';
+};
+router.get('/liquidity-overview', async (req: Request, res: Response) => {
+  try {
+    const days = daysOf(req.query.days || '30', 90);
+    const result = await swrCache(`liqoverview:${days}`, 20, async () => {
+      const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+      const symbols = await getActiveSymbols();
+      const latest = await query(
+        `SELECT DISTINCT ON (symbol) symbol, ts, mid, spread_bps, cost_10k, cost_100k, cost_1m
+         FROM liquidity_snapshots WHERE ts > NOW() - INTERVAL '2 hours' ORDER BY symbol, ts DESC`);
+      const last = new Map(latest.map((r: any) => [r.symbol, r]));
+      const markets = [];
+      for (const symbol of symbols) {
+        // Live and exact when BULK's whole book is in memory; else the latest snapshot.
+        const fb = fullBook(symbol);
+        if (fb) {
+          const bands = bandsFromBook(fb.bids, fb.asks, fb.mid);
+          markets.push({
+            symbol, group: groupOf(symbol), mid: fb.mid,
+            spread: ((fb.asks[0].px - fb.bids[0].px) / fb.mid) * 1e4,
+            c10k: roundTrip(fb.bids, fb.asks, fb.mid, 10_000), c100k: roundTrip(fb.bids, fb.asks, fb.mid, 100_000), c1m: roundTrip(fb.bids, fb.asks, fb.mid, 1_000_000),
+            depth: Object.fromEntries(Object.entries(bands).map(([k, v]) => [k, { bid: v.bid, ask: v.ask, total: v.total }])),
+          });
+          continue;
+        }
+        const row: any = last.get(symbol);
+        const mid = num(row?.mid);
+        const curve = await getCache<{ book: { buy: ImpactSide; sell: ImpactSide } | null }>(`analytics:impact:${symbol}`)
+          ?? await getCache<{ book: { buy: ImpactSide; sell: ImpactSide } | null }>(`analytics:impact_stale:${symbol}`);
+        const bands = mid ? bandDepths(curve?.book, mid) : null;
+        if (!row && !bands) continue;
+        markets.push({
+          symbol, group: groupOf(symbol), mid,
+          spread: num(row?.spread_bps), c10k: num(row?.cost_10k), c100k: num(row?.cost_100k), c1m: num(row?.cost_1m),
+          depth: bands ? Object.fromEntries(Object.entries(bands).map(([k, v]) => [k, { bid: v.bid, ask: v.ask, total: v.total }])) : null,
+        });
+      }
+      const daily = await query(
+        `SELECT date_trunc('day', ts) AS d, symbol, COUNT(*)::int AS n,
+                AVG(spread_bps) AS spread, AVG(cost_10k) AS c10k, AVG(cost_100k) AS c100k, AVG(cost_1m) AS c1m,
+                AVG(bid_10bp + ask_10bp) AS d10, AVG(bid_25bp + ask_25bp) AS d25, AVG(bid_50bp + ask_50bp) AS d50, AVG(bid_100bp + ask_100bp) AS d100,
+                AVG(bid_depth_2pct) AS b2, AVG(ask_depth_2pct) AS a2
+         FROM liquidity_snapshots WHERE ts > NOW() - make_interval(days => $1)
+         GROUP BY 1, 2 ORDER BY 1, 2`, [days]);
+      const hours = await query(
+        `SELECT symbol, EXTRACT(HOUR FROM ts)::int AS h, AVG(cost_100k) AS c100k, AVG(spread_bps) AS spread, AVG(bid_25bp + ask_25bp) AS d25
+         FROM liquidity_snapshots WHERE ts > NOW() - INTERVAL '14 days' GROUP BY 1, 2 ORDER BY 1, 2`);
+      // By trading session in New York time (snapshots are stored in UTC): US regular hours
+      // (Mon–Fri 9:30–16:00), weeknights (the rest of Mon–Fri) and weekends. Stocks trade
+      // 24/7 on BULK, so this shows what happens to their books when Wall Street is shut.
+      // US holidays count as weekdays here.
+      const sessions = await query(
+        `WITH s AS (
+           SELECT symbol, cost_100k, spread_bps, bid_25bp + ask_25bp AS d25,
+                  (ts AT TIME ZONE 'UTC') AT TIME ZONE 'America/New_York' AS ny
+           FROM liquidity_snapshots WHERE ts > NOW() - INTERVAL '14 days')
+         SELECT symbol,
+                CASE WHEN EXTRACT(ISODOW FROM ny) >= 6 THEN 'weekend'
+                     WHEN ny::time >= '09:30' AND ny::time < '16:00' THEN 'open'
+                     ELSE 'night' END AS session,
+                COUNT(*)::int AS n,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY cost_100k) FILTER (WHERE cost_100k < 500) AS c100k,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY spread_bps) AS spread,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY d25) AS d25
+         FROM s GROUP BY 1, 2 ORDER BY 1, 2`);
+      const span = await query(
+        `SELECT MIN(ts) AS first, MIN(ts) FILTER (WHERE bid_25bp IS NOT NULL) AS first_bands, MAX(ts) AS last FROM liquidity_snapshots`);
+      return {
+        days,
+        coverage: { first: span[0]?.first ? new Date(span[0].first).getTime() : null, firstBands: span[0]?.first_bands ? new Date(span[0].first_bands).getTime() : null, last: span[0]?.last ? new Date(span[0].last).getTime() : null },
+        markets,
+        daily: daily.map((r: any) => ({ day: new Date(r.d).getTime(), symbol: r.symbol, group: groupOf(r.symbol), n: r.n,
+          spread: num(r.spread), c10k: num(r.c10k), c100k: num(r.c100k), c1m: num(r.c1m), d10: num(r.d10), d25: num(r.d25), d50: num(r.d50), d100: num(r.d100),
+          bid2: num(r.b2), ask2: num(r.a2) })),
+        byHour: hours.map((r: any) => ({ symbol: r.symbol, group: groupOf(r.symbol), hour: r.h, c100k: num(r.c100k), spread: num(r.spread), d25: num(r.d25) })),
+        bySession: sessions.map((r: any) => ({ symbol: r.symbol, group: groupOf(r.symbol), session: r.session, n: r.n, c100k: num(r.c100k), spread: num(r.spread), d25: num(r.d25) })),
+      };
+    }, 3600);
+    res.json(result);
+  } catch (e: any) { res.status(500).json({ error: e.message || 'liquidity overview failed' }); }
+});
+
+// GET /analytics/execution?days=1 — do BULK traders get the price they see?
+// Every market order scored against the best price on the book just before it
+// landed (services/execQuality): share filled entirely at the shown price, average
+// slippage vs that price, the worst 5%, and how long the best price stays put.
+router.get('/execution', async (req: Request, res: Response) => {
+  try {
+    const days = daysOf(req.query.days || '1', 30);
+    const result = await swrCache(`execq:${days}`, 30, async () => {
+      const since = Date.now() - days * 86_400_000;
+      const rows = await query(`SELECT EXTRACT(EPOCH FROM hour) * 1000 AS h, symbol, orders, at_shown, better, slip_sum, slip_p95, usd, quote_life_ms
+                                FROM exec_quality_hourly WHERE hour >= to_timestamp($1 / 1000.0) - INTERVAL '1 hour'`, [since]);
+      const byKey = new Map<string, { hour: number; symbol: string; orders: number; atShown: number; better: number; slipSum: number; slipP95: number | null; usd: number; quoteLifeMs: number | null }>();
+      for (const r of rows as any[]) byKey.set(`${Number(r.h)}|${r.symbol}`, { hour: Number(r.h), symbol: r.symbol, orders: Number(r.orders), atShown: Number(r.at_shown), better: Number(r.better), slipSum: Number(r.slip_sum), slipP95: r.slip_p95 === null ? null : Number(r.slip_p95), usd: Number(r.usd), quoteLifeMs: r.quote_life_ms === null ? null : Number(r.quote_life_ms) });
+      for (const l of liveExecHours()) byKey.set(`${l.hour}|${l.symbol}`, l); // the current hour, live
+      const hoursIn = [...byKey.values()].filter((x) => x.hour + 3_600_000 > since);
+      const roll = (list: typeof hoursIn) => {
+        const orders = list.reduce((a, x) => a + x.orders, 0);
+        const w = (f: (x: (typeof hoursIn)[number]) => number | null) => { let n = 0, d = 0; for (const x of list) { const v = f(x); if (v !== null && x.orders > 0) { n += v * x.orders; d += x.orders; } } return d ? n / d : null; };
+        const lifes = list.map((x) => x.quoteLifeMs).filter((v): v is number => v !== null).sort((a, b) => a - b);
+        return {
+          orders, usd: list.reduce((a, x) => a + x.usd, 0),
+          atShown: orders ? list.reduce((a, x) => a + x.atShown, 0) / orders : null,
+          better: orders ? list.reduce((a, x) => a + x.better, 0) / orders : null,
+          avgSlip: orders ? list.reduce((a, x) => a + x.slipSum, 0) / orders : null,
+          p95Slip: w((x) => x.slipP95),
+          quoteLifeMs: lifes.length ? lifes[Math.floor(lifes.length / 2)] : null,
+        };
+      };
+      const symbols = [...new Set(hoursIn.map((x) => x.symbol))];
+      const days_ = new Map<number, typeof hoursIn>();
+      for (const x of hoursIn) { const d = Math.floor(x.hour / 86_400_000) * 86_400_000; if (!days_.has(d)) days_.set(d, []); days_.get(d)!.push(x); }
+      return {
+        days, since,
+        firstHour: hoursIn.length ? Math.min(...hoursIn.map((x) => x.hour)) : null,
+        all: roll(hoursIn),
+        markets: symbols.map((symbol) => ({ symbol, group: groupOf(symbol), ...roll(hoursIn.filter((x) => x.symbol === symbol)) })).filter((m) => m.orders > 0).sort((a, b) => b.orders - a.orders),
+        daily: [...days_].sort((a, b) => a[0] - b[0]).map(([day, list]) => ({ day, ...roll(list) })),
+      };
+    }, 600);
+    res.json(result);
+  } catch (e: any) { res.status(500).json({ error: e.message || 'execution failed' }); }
+});
+
+// GET /analytics/depth-live/BTC — one market's book right now, from BULK's whole live
+// book: spread, depth within ±10/25/50/100bp per side, and a depth profile (how much
+// rests within each distance) for a small depth chart. Cached a second: many viewers,
+// one computation.
+const PROFILE_BPS = [1, 2, 3, 5, 7.5, 10, 15, 20, 25, 35, 50, 75, 100];
+router.get('/depth-live/:coin', async (req: Request, res: Response) => {
+  try {
+    const symbol = sym(req.params.coin);
+    const result = await swrCache(`depthlive:${symbol}`, 1, async () => {
+      const fb = fullBook(symbol);
+      if (!fb) return null;
+      const bands = bandsFromBook(fb.bids, fb.asks, fb.mid);
+      const cum = (levels: { px: number; sz: number }[], bp: number, side: 'bid' | 'ask') => {
+        const lim = side === 'bid' ? fb.mid * (1 - bp / 1e4) : fb.mid * (1 + bp / 1e4);
+        return levels.reduce((t, l) => ((side === 'bid' ? l.px >= lim : l.px <= lim) ? t + l.px * l.sz : t), 0);
+      };
+      return {
+        symbol, t: Date.now(), mid: fb.mid,
+        bestBid: fb.bids[0].px, bestAsk: fb.asks[0].px,
+        spread: ((fb.asks[0].px - fb.bids[0].px) / fb.mid) * 1e4,
+        bands, profile: PROFILE_BPS.map((bp) => ({ bp, bid: cum(fb.bids, bp, 'bid'), ask: cum(fb.asks, bp, 'ask') })),
+      };
+    }, 30);
+    if (!result) return res.status(404).json({ error: 'No live book for this market yet' });
+    res.json(result);
+  } catch (e: any) { res.status(500).json({ error: e.message || 'depth failed' }); }
+});
+
+// GET /analytics/walls — big resting orders near the price, live, plus the latest
+// ones that were filled or pulled (services/execQuality).
+router.get('/walls', async (_req: Request, res: Response) => {
+  res.json(await swrCache('walls', 1, async () => wallSnapshot(80), 30));
+});
+
+// GET /analytics/regime-changes?hours=24 — every market's regime changes, from the
+// regime we record each minute (ticker_snapshots), newest first, and since when each
+// market has been in its current regime.
+router.get('/regime-changes', async (req: Request, res: Response) => {
+  try {
+    const hours = Math.max(1, Math.min(168, parseInt(String(req.query.hours || '24'), 10) || 24));
+    const result = await swrCache(`regimechg:${hours}`, 30, async () => {
+      const rows = await query(
+        `WITH r AS (
+           SELECT symbol, timestamp, regime, regime_vol,
+                  LAG(regime) OVER (PARTITION BY symbol ORDER BY timestamp) AS prev
+           FROM ticker_snapshots WHERE timestamp > NOW() - make_interval(hours => $1 + 1) AND regime IS NOT NULL)
+         SELECT symbol, timestamp, regime, prev, regime_vol FROM r
+         WHERE prev IS NOT NULL AND regime <> prev AND timestamp > NOW() - make_interval(hours => $1)
+         ORDER BY timestamp DESC LIMIT 300`, [hours]);
+      const since = await query(
+        `SELECT DISTINCT ON (symbol) symbol, timestamp FROM (
+           SELECT symbol, timestamp, regime, LAG(regime) OVER (PARTITION BY symbol ORDER BY timestamp) AS prev
+           FROM ticker_snapshots WHERE timestamp > NOW() - INTERVAL '7 days' AND regime IS NOT NULL) x
+         WHERE prev IS NOT NULL AND regime <> prev ORDER BY symbol, timestamp DESC`);
+      return {
+        hours,
+        changes: rows.map((r: any) => ({ symbol: r.symbol, t: new Date(r.timestamp).getTime(), regime: Number(r.regime), prev: Number(r.prev), vol: r.regime_vol === null ? null : Number(r.regime_vol) })),
+        since: Object.fromEntries(since.map((r: any) => [r.symbol, new Date(r.timestamp).getTime()])),
+      };
+    }, 300);
+    res.json(result);
+  } catch (e: any) { res.status(500).json({ error: e.message || 'regime changes failed' }); }
+});
+
 // GET /analytics/positioning — where the top traders stand per market (latest
 // snapshot, with the change over 24h). ?symbol=&days= for one market's history.
 router.get('/positioning', async (req: Request, res: Response) => {
@@ -3459,10 +3644,20 @@ const OB_STALE_MAX_MS = 5 * 60_000; // never serve a book older than 5 minutes
 // Fetch BULK's /l2book and fold it into our normalized snapshot shape. Throws on
 // any upstream/parse failure so the caller can decide whether to serve stale.
 export async function loadOrderBook(coin: string, nlevels: number): Promise<any> {
-  const url = `${BULK_API_BASE}/l2book?type=l2book&coin=${encodeURIComponent(coin)}&nlevels=${nlevels}`;
-  const upstream = await bulkFetch(url);
-  if (!upstream.ok) throw new Error(`BULK /l2book returned ${upstream.status}`);
-  const raw: any = await upstream.json();
+  // Prefer the full live book we already keep from BULK's l2Delta stream: no BULK call at
+  // all (the workspace book and this page polled /l2book once a second per open market),
+  // and every level, not BULK's REST cap of 20. REST is the fallback when the stream is
+  // down or stale. Per-level order counts only exist on REST, so they're blank here.
+  const fb = fullBook(coin);
+  let raw: any;
+  if (fb) {
+    raw = { levels: [fb.bids.slice(0, nlevels).map((l) => ({ px: l.px, sz: l.sz })), fb.asks.slice(0, nlevels).map((l) => ({ px: l.px, sz: l.sz }))] };
+  } else {
+    const url = `${BULK_API_BASE}/l2book?type=l2book&coin=${encodeURIComponent(coin)}&nlevels=${nlevels}`;
+    const upstream = await bulkFetch(url);
+    if (!upstream.ok) throw new Error(`BULK /l2book returned ${upstream.status}`);
+    raw = await upstream.json();
+  }
   // Validate shape defensively — BULK's docs say `levels: [bids, asks]`.
   if (!raw || !Array.isArray(raw.levels) || raw.levels.length !== 2) {
     throw new Error(`malformed /l2book shape: ${JSON.stringify(raw).slice(0, 120)}`);
@@ -3473,8 +3668,9 @@ export async function loadOrderBook(coin: string, nlevels: number): Promise<any>
 
   // Compute derived stats here so the frontend doesn't have to redo math on
   // every refresh. All values are USD-quoted (BULK markets are USD quote).
-  const bestBid = bids[0] ? { px: Number(bids[0].px), sz: Number(bids[0].sz), n: Number(bids[0].n) } : null;
-  const bestAsk = asks[0] ? { px: Number(asks[0].px), sz: Number(asks[0].sz), n: Number(asks[0].n) } : null;
+  const cnt = (l: any) => (l.n === undefined || l.n === null ? null : Number(l.n));
+  const bestBid = bids[0] ? { px: Number(bids[0].px), sz: Number(bids[0].sz), n: cnt(bids[0]) } : null;
+  const bestAsk = asks[0] ? { px: Number(asks[0].px), sz: Number(asks[0].sz), n: cnt(asks[0]) } : null;
 
   let mid: number | null = null;
   let spreadAbs: number | null = null;
@@ -3485,14 +3681,17 @@ export async function loadOrderBook(coin: string, nlevels: number): Promise<any>
     spreadBps = mid > 0 ? (spreadAbs / mid) * 10000 : null;
   }
 
-  // Depth within ±2% of mid (notional USD).
+  // Depth within ±2% of mid (notional USD), over the WHOLE book when we have it: BULK's 20
+  // REST levels only reach ~0.06% on BTC, so the card showed $1.86M against ~$11.2M real.
+  const depthBids: any[] = fb ? fb.bids : bids;
+  const depthAsks: any[] = fb ? fb.asks : asks;
   const depth2pct = (() => {
     if (!mid) return { bid: 0, ask: 0 };
     const lo = mid * 0.98, hi = mid * 1.02;
-    const bidUsd = bids
+    const bidUsd = depthBids
       .filter((l: any) => Number(l.px) >= lo)
       .reduce((s: number, l: any) => s + Number(l.px) * Number(l.sz), 0);
-    const askUsd = asks
+    const askUsd = depthAsks
       .filter((l: any) => Number(l.px) <= hi)
       .reduce((s: number, l: any) => s + Number(l.px) * Number(l.sz), 0);
     return { bid: bidUsd, ask: askUsd };
@@ -3641,7 +3840,7 @@ const CMP_VENUES: Record<string, {
 }> = {
   hyperliquid: {
     label: 'Hyperliquid',
-    takerBps: 3.5, // HL public perp taker ~0.035%
+    takerBps: 4.5, // HL base-tier perp taker 0.045% (tier 0, before volume/staking discounts)
     symbol: (b) => b,
     // HL's l2Book always returns 20 levels, but `nSigFigs` changes the PRICE
     // granularity: finest reaches ~±0.03% ($8M), nSigFigs=2 reaches ~±30%

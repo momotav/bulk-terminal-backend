@@ -20,6 +20,7 @@ import { startGapBackfill } from './services/gapBackfill';
 import { seedWalletDaily } from './services/walletDaily';
 import { startAccountStream } from './services/accountStream';
 import { startMarketSnapshots } from './jobs/marketSnapshots';
+import { startExecQuality } from './services/execQuality';
 import { startReconciliation, latestHealth } from './jobs/reconciliation';
 import { startDevnetPoller } from './jobs/devnetPoller';
 import { initRedis, getCacheStats } from './services/cache';
@@ -431,6 +432,7 @@ async function start() {
   startAccountStream();
   // Liquidity + positioning history, every 5 min.
   startMarketSnapshots();
+  startExecQuality().catch((e) => console.error('execution quality failed to start', e));
 
   // Enrich the PnL leaderboard from BULK account data for our top traders by
   // volume (BULK's own indexer leaderboard is disabled — we build it ourselves).

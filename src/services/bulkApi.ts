@@ -241,6 +241,11 @@ const MAX_FILL_PAGES = 8;
 const SKIP_TICKERS_ENDPOINT = true; // BULK's /tickers 404s on mainnet; flip if it returns
 const FILLS_KEEP_SECONDS = 6 * 3600;
 
+/** Wallets whose closed-position history BULK cut short on the last fetch (deep pages
+ *  fail with HISTORY_STORAGE_ERROR on very busy wallets). The route reports it so the page
+ *  can say which periods are incomplete instead of showing them as whole. */
+export const partialClosedHistory = new Map<string, number>();
+
 class BulkApiService {
   private baseUrl: string;
 
@@ -752,7 +757,35 @@ class BulkApiService {
       // racing two /account requests into BULK's rate limiter. On a transient
       // failure swrCache serves the last good list rather than blanking.
       return await swrCache<unknown[]>(key, 60, async () => {
-        const parsed = await this.postAccount(walletAddress, 'positions');
+        // Paged, 100 per request, following BULK's cursor. Asking for the whole history in one
+        // request fails on busy wallets (BULK answers 500 HISTORY_STORAGE_ERROR "history storage
+        // is unavailable"), which left their Recent Trades stuck retrying forever. Capped at 30
+        // pages of 100 (3,000 positions): each page is one BULK /account call.
+        // Deeper pages can fail too (on HNHW… every page size broke ~600 positions back), so a
+        // failure after the first page keeps what we have instead of failing the whole history.
+        const PAGE = 100;
+        partialClosedHistory.delete(walletAddress);
+        const rowsAll: unknown[] = [];
+        let cursor: string | null = null;
+        for (let pageNo = 0; pageNo < 30; pageNo++) {
+          let page: { data?: unknown[]; page?: { hasMore?: boolean; nextCursor?: string } } | unknown[];
+          try {
+            page = await this.postAccount(walletAddress, 'positions', 8000, false, cursor ? { limit: PAGE, cursor } : { limit: PAGE }) as typeof page;
+          } catch (err) {
+            if (pageNo === 0) throw err;
+            console.warn(`[bulkApi.getClosedPositions] ${walletAddress.slice(0, 8)}… stopped at page ${pageNo + 1} (${rowsAll.length} positions): ${(err as Error).message}`);
+            partialClosedHistory.set(walletAddress, Date.now());
+            break;
+          }
+          const env = Array.isArray(page) ? { data: page } : (page ?? {});
+          const chunk = Array.isArray((env as { data?: unknown[] }).data) ? (env as { data: unknown[] }).data : [];
+          rowsAll.push(...chunk);
+          const pg = (env as { page?: { hasMore?: boolean; nextCursor?: string } }).page;
+          if (!pg?.hasMore || !pg.nextCursor || chunk.length === 0) break;
+          if (pageNo === 29) { partialClosedHistory.set(walletAddress, Date.now()); break; } // capped: more exists
+          cursor = pg.nextCursor;
+        }
+        const parsed = { data: rowsAll };
         // v1.0.17 paged envelope { data: [...], page } vs older bare array.
         const data: unknown[] = Array.isArray(parsed)
           ? parsed
