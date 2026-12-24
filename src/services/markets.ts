@@ -64,6 +64,7 @@ export type AssetClass = 'crypto' | 'stock';
 export const STOCK_COINS: readonly string[] = [
   'NVDA', 'TSLA', 'MSTR', 'MU', 'SNDK', 'SKHYNIX', 'CRCL', 'SPACEX', 'US500', 'SOXL', 'QQQ', 'ANT', 'AAPL', 'META',
   'NET', // Cloudflare: priced to 3 decimals like the other stocks; was falling through to crypto
+  'BRENT', 'WTI', 'NGAS', 'SILVER', // commodities (Dec 2026): oil, gas and silver sit with TradFi
 ];
 const STOCK_SET = new Set(STOCK_COINS);
 
