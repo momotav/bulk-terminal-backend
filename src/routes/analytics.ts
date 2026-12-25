@@ -3643,6 +3643,9 @@ const OB_STALE_MAX_MS = 5 * 60_000; // never serve a book older than 5 minutes
 
 // Fetch BULK's /l2book and fold it into our normalized snapshot shape. Throws on
 // any upstream/parse failure so the caller can decide whether to serve stale.
+// BULK's public /l2book hard-caps at 20 levels (nlevels > 20 returns 429).
+const BULK_REST_LEVELS = 20;
+
 export async function loadOrderBook(coin: string, nlevels: number): Promise<any> {
   // Prefer the full live book we already keep from BULK's l2Delta stream: no BULK call at
   // all (the workspace book and this page polled /l2book once a second per open market),
@@ -3653,7 +3656,7 @@ export async function loadOrderBook(coin: string, nlevels: number): Promise<any>
   if (fb) {
     raw = { levels: [fb.bids.slice(0, nlevels).map((l) => ({ px: l.px, sz: l.sz })), fb.asks.slice(0, nlevels).map((l) => ({ px: l.px, sz: l.sz }))] };
   } else {
-    const url = `${BULK_API_BASE}/l2book?type=l2book&coin=${encodeURIComponent(coin)}&nlevels=${nlevels}`;
+    const url = `${BULK_API_BASE}/l2book?type=l2book&coin=${encodeURIComponent(coin)}&nlevels=${Math.min(nlevels, BULK_REST_LEVELS)}`;
     const upstream = await bulkFetch(url);
     if (!upstream.ok) throw new Error(`BULK /l2book returned ${upstream.status}`);
     raw = await upstream.json();
@@ -3710,6 +3713,8 @@ export async function loadOrderBook(coin: string, nlevels: number): Promise<any>
     timestamp: typeof raw.timestamp === 'number' ? Math.floor(raw.timestamp / 1_000_000) : Date.now(),
     bids: bids.map((l: any) => ({ px: Number(l.px), sz: Number(l.sz), n: Number(l.n) })),
     asks: asks.map((l: any) => ({ px: Number(l.px), sz: Number(l.sz), n: Number(l.n) })),
+    // true: every level BULK publishes (live stream); false: BULK's REST top 20 only.
+    full: !!fb,
     stats: {
       bestBid,
       bestAsk,
@@ -3740,8 +3745,10 @@ router.get('/orderbook/:coin', async (req: Request, res: Response) => {
   // asks for but clamp the actual upstream request to BULK's real ceiling, so
   // the deep depth/impact tools degrade to 20 levels instead of erroring out.
   // (A deeper book would require reconstructing it from BULK's l2book WS feed.)
-  const BULK_MAX_LEVELS = 20;
-  const nlevels = Math.max(1, Math.min(BULK_MAX_LEVELS, parseInt(String(req.query.nlevels ?? '20'), 10) || 20));
+  // The full book from the l2Delta stream has every level, so up to 500 are served from it;
+  // loadOrderBook clamps to BULK's REST cap only when it has to fall back to /l2book.
+  const MAX_LEVELS = 500;
+  const nlevels = Math.max(1, Math.min(MAX_LEVELS, parseInt(String(req.query.nlevels ?? '20'), 10) || 20));
   const cacheKey = `analytics:orderbook:${coin}:${nlevels}`;
 
   const cached = await getCache<unknown>(cacheKey);
